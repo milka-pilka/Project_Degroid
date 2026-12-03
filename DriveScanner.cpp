@@ -3,590 +3,577 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-
 #include <windows.h>
 #include <winioctl.h>
-#include <shellapi.h>
-#include <shobjidl.h>
-#include <objbase.h>
 
-#include <QFile>
 #include <QCryptographicHash>
-#include <QDateTime>
 
-#include <fstream>
-#include <sstream>
-#include <algorithm>
-#include <cctype>
+#include <vector>
+#include <array>
+#include <thread>
+#include <atomic>
+#include <mutex>
 #include <chrono>
-
-namespace fs = std::filesystem;
+#include <cmath>
+#include <ctime>
+#include <cstring>
+#include <algorithm>
+#include <cwctype>
 
 namespace {
 
-struct ComInitGuard {
-    HRESULT hr;
-    ComInitGuard() : hr(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)) {}
-    ~ComInitGuard() {
-        if (SUCCEEDED(hr)) {
-            CoUninitialize();
+std::wstring toLowerW(const std::wstring& s) {
+    std::wstring res = s;
+    std::transform(res.begin(), res.end(), res.begin(), [](wchar_t c) {
+        return static_cast<wchar_t>(std::towlower(c));
+    });
+    return res;
+}
+
+std::wstring extractExtensionW(const std::wstring& fileName) {
+    size_t dot = fileName.find_last_of(L'.');
+    if (dot == std::wstring::npos || dot == 0) return L"";
+    return toLowerW(fileName.substr(dot));
+}
+
+bool isStandardOsServiceDir(const std::wstring& lowerDirName) {
+    return lowerDirName == L"system volume information" ||
+           lowerDirName == L".spotlight-v100" ||
+           lowerDirName == L".fseventsd" ||
+           lowerDirName == L".trashes" ||
+           lowerDirName == L".temporaryitems" ||
+           lowerDirName == L"$recycle.bin";
+}
+
+bool isBenignOsMetadataFile(const std::wstring& lowerFileName) {
+    return lowerFileName == L".ds_store" ||
+           lowerFileName == L".store.db" ||
+           lowerFileName == L"thumbs.db" ||
+           lowerFileName == L"desktop.ini" ||
+           lowerFileName == L"indexervolumeguid" ||
+           lowerFileName == L"wpsettings.dat";
+}
+
+bool hasDoubleDisguisedExtension(const std::wstring& lowerName) {
+    static const std::vector<std::wstring> decoyExts = {
+        L".pdf", L".doc", L".docx", L".xls", L".xlsx", L".ppt", L".pptx",
+        L".txt", L".rtf", L".jpg", L".jpeg", L".png", L".mp4", L".mp3",
+        L".zip", L".rar", L".7z"
+    };
+    static const std::vector<std::wstring> execExts = {
+        L".exe", L".scr", L".pif", L".com", L".bat", L".cmd",
+        L".vbs", L".vbe", L".js", L".jse", L".ps1", L".hta", L".wsf"
+    };
+
+    size_t lastDot = lowerName.find_last_of(L'.');
+    if (lastDot == std::wstring::npos || lastDot == 0) return false;
+
+    std::wstring lastExt = lowerName.substr(lastDot);
+    bool isExec = std::find(execExts.begin(), execExts.end(), lastExt) != execExts.end();
+    if (!isExec) return false;
+
+    std::wstring stem = lowerName.substr(0, lastDot);
+    size_t prevDot = stem.find_last_of(L'.');
+    if (prevDot == std::wstring::npos) return false;
+
+    std::wstring prevExt = stem.substr(prevDot);
+    return std::find(decoyExts.begin(), decoyExts.end(), prevExt) != decoyExts.end();
+}
+
+bool isExecutableOrScriptExt(const std::wstring& ext) {
+    static const std::vector<std::wstring> exts = {
+        L".exe", L".dll", L".scr", L".pif", L".com", L".msi",
+        L".bat", L".cmd", L".ps1", L".vbs", L".vbe", L".js", L".jse", L".wsf", L".hta"
+    };
+    return std::find(exts.begin(), exts.end(), ext) != exts.end();
+}
+
+bool isMacroCapableExt(const std::wstring& ext) {
+    static const std::vector<std::wstring> exts = {
+        L".docm", L".xlsm", L".pptm", L".dotm", L".xltm", L".doc", L".xls", L".ppt", L".docx", L".xlsx"
+    };
+    return std::find(exts.begin(), exts.end(), ext) != exts.end();
+}
+
+bool bufferContainsAsciiCaseInsensitive(const uint8_t* data, size_t len, const char* needle) {
+    size_t nLen = std::strlen(needle);
+    if (nLen == 0 || len < nLen) return false;
+    for (size_t i = 0; i <= len - nLen; ++i) {
+        bool ok = true;
+        for (size_t j = 0; j < nLen; ++j) {
+            char c1 = static_cast<char>(std::tolower(data[i + j]));
+            char c2 = static_cast<char>(std::tolower(static_cast<unsigned char>(needle[j])));
+            if (c1 != c2) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
+bool bufferContainsUtf16LeCaseInsensitive(const uint8_t* data, size_t len, const char* asciiNeedle) {
+    size_t nLen = std::strlen(asciiNeedle);
+    size_t byteNeedleLen = nLen * 2;
+    if (nLen == 0 || len < byteNeedleLen) return false;
+    for (size_t i = 0; i <= len - byteNeedleLen; ++i) {
+        bool ok = true;
+        for (size_t j = 0; j < nLen; ++j) {
+            if (data[i + j * 2 + 1] != 0) {
+                ok = false;
+                break;
+            }
+            char c1 = static_cast<char>(std::tolower(data[i + j * 2]));
+            char c2 = static_cast<char>(std::tolower(static_cast<unsigned char>(asciiNeedle[j])));
+            if (c1 != c2) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
+double computeShannonEntropy(const uint8_t* data, size_t len) {
+    if (len == 0) return 0.0;
+    std::array<size_t, 256> freq{};
+    for (size_t i = 0; i < len; ++i) {
+        ++freq[data[i]];
+    }
+    double entropy = 0.0;
+    const double invLen = 1.0 / static_cast<double>(len);
+    for (size_t count : freq) {
+        if (count > 0) {
+            double p = count * invLen;
+            entropy -= p * std::log2(p);
         }
     }
+    return entropy;
+}
+
+// Подсчёт SHA-256 без повторного открытия файла (использует уже открытый HANDLE и прочитанный заголовок)
+std::string computeSha256SinglePass(const std::wstring& filePath,
+                                    HANDLE existingHandle,
+                                    const uint8_t* prefixData,
+                                    size_t prefixLen) {
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+
+    HANDLE hFile = existingHandle;
+    bool openedHere = false;
+
+    if (hFile != INVALID_HANDLE_VALUE) {
+        if (prefixData && prefixLen > 0) {
+            hash.addData(reinterpret_cast<const char*>(prefixData), static_cast<int>(prefixLen));
+        }
+    } else {
+        hFile = CreateFileW(
+            filePath.c_str(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_SEQUENTIAL_SCAN,
+            nullptr
+            );
+        if (hFile == INVALID_HANDLE_VALUE) {
+            return {};
+        }
+        openedHere = true;
+    }
+
+    std::vector<char> ioBuf(131072);
+    DWORD bytesRead = 0;
+    while (ReadFile(hFile, ioBuf.data(), static_cast<DWORD>(ioBuf.size()), &bytesRead, nullptr) && bytesRead > 0) {
+        hash.addData(ioBuf.data(), static_cast<int>(bytesRead));
+    }
+
+    if (openedHere) {
+        CloseHandle(hFile);
+    }
+
+    return hash.result().toHex().toStdString();
+}
+
+std::string currentTimestampRu() {
+    std::time_t now = std::time(nullptr);
+    std::tm tmBuf{};
+    localtime_s(&tmBuf, &now);
+    char buf[32];
+    std::strftime(buf, sizeof(buf), "%d.%m.%Y %H:%M:%S", &tmBuf);
+    return std::string(buf);
+}
+
+struct DirEntry {
+    std::wstring path;
+    bool insideOsServiceDir = false;
 };
 
-std::string toLowerAscii(std::string s) {
-    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
-    return s;
-}
-
-std::string wideToUtf8(const std::wstring& w) {
-    if (w.empty()) return {};
-    int sizeNeeded = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string result(sizeNeeded, 0);
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), result.data(), sizeNeeded, nullptr, nullptr);
-    return result;
-}
-
-std::string readTextFileNormalized(const fs::path& p) {
-    std::ifstream file(p, std::ios::binary);
-    if (!file) return {};
-    std::vector<unsigned char> raw((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-    if (raw.empty()) return {};
-
-    // Поддержка UTF-16 LE BOM (часто встречается в autorun.inf на Windows)
-    if (raw.size() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE) {
-        std::wstring ws;
-        for (size_t i = 2; i + 1 < raw.size(); i += 2) {
-            wchar_t wc = static_cast<wchar_t>(raw[i] | (raw[i + 1] << 8));
-            ws.push_back(wc);
-        }
-        return wideToUtf8(ws);
-    }
-
-    // Пропускаем UTF-8 BOM при наличии
-    size_t offset = (raw.size() >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) ? 3 : 0;
-    return std::string(reinterpret_cast<const char*>(raw.data() + offset), raw.size() - offset);
-}
+struct FileCandidate {
+    std::wstring fileName;
+    std::wstring fullPath;
+    uint64_t fileSize = 0;
+    bool isHiddenOrSys = false;
+    bool insideOsServiceDir = false;
+};
 
 } // namespace
 
 bool DriveScanner::isUsbFixedDrive(const std::wstring& rootPath) {
     if (rootPath.size() < 2) return false;
-    std::wstring devicePath = L"\\\\.\\" + rootPath.substr(0, 2);
-    HANDLE hDevice = CreateFileW(devicePath.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                 nullptr, OPEN_EXISTING, 0, nullptr);
+    std::wstring volumePath = L"\\\\.\\" + rootPath.substr(0, 2);
+
+    HANDLE hDevice = CreateFileW(
+        volumePath.c_str(),
+        0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr,
+        OPEN_EXISTING,
+        0,
+        nullptr
+        );
     if (hDevice == INVALID_HANDLE_VALUE) return false;
 
     STORAGE_PROPERTY_QUERY query{};
     query.PropertyId = StorageDeviceProperty;
     query.QueryType = PropertyStandardQuery;
 
-    BYTE buffer[1024]{};
+    std::array<uint8_t, 1024> buffer{};
     DWORD bytesReturned = 0;
     bool isUsb = false;
-    if (DeviceIoControl(hDevice, IOCTL_STORAGE_QUERY_PROPERTY, &query, sizeof(query),
-                        buffer, sizeof(buffer), &bytesReturned, nullptr)) {
-        auto* desc = reinterpret_cast<STORAGE_DEVICE_DESCRIPTOR*>(buffer);
-        isUsb = (desc->BusType == BusTypeUsb);
+
+    if (DeviceIoControl(hDevice,
+                        IOCTL_STORAGE_QUERY_PROPERTY,
+                        &query,
+                        sizeof(query),
+                        buffer.data(),
+                        static_cast<DWORD>(buffer.size()),
+                        &bytesReturned,
+                        nullptr)) {
+        auto* desc = reinterpret_cast<STORAGE_DEVICE_DESCRIPTOR*>(buffer.data());
+        if (desc->BusType == BusTypeUsb) {
+            isUsb = true;
+        }
     }
+
     CloseHandle(hDevice);
     return isUsb;
 }
 
-std::string DriveScanner::computeSha256(const fs::path& filePath) {
-    QFile file(QString::fromStdWString(filePath.wstring()));
-    if (!file.open(QIODevice::ReadOnly)) {
-        return "недоступен";
-    }
-    QCryptographicHash hash(QCryptographicHash::Sha256);
-    if (hash.addData(&file)) {
-        return hash.result().toHex().toStdString();
-    }
-    return "ошибка расчёта";
-}
-
-bool DriveScanner::isPEExecutable(const fs::path& filePath) {
-    std::ifstream file(filePath, std::ios::binary);
-    if (!file) return false;
-
-    char mz[2] = {0};
-    file.read(mz, 2);
-    if (file.gcount() != 2 || mz[0] != 'M' || mz[1] != 'Z') return false;
-
-    file.seekg(0x3C, std::ios::beg);
-    uint32_t peOffset = 0;
-    file.read(reinterpret_cast<char*>(&peOffset), sizeof(peOffset));
-    if (!file || peOffset > 1024 * 1024) return true; // MZ уже есть
-
-    file.seekg(peOffset, std::ios::beg);
-    char peSig[4] = {0};
-    file.read(peSig, 4);
-    if (file.gcount() == 4 && peSig[0] == 'P' && peSig[1] == 'E' && peSig[2] == 0 && peSig[3] == 0) {
-        return true;
-    }
-    return true;
-}
-
-bool DriveScanner::hasDisguisedOfficeIcon(const fs::path& exePath, std::string& iconHint) {
-    HICON hLargeIcon = nullptr;
-    UINT extracted = ExtractIconExW(exePath.c_str(), 0, &hLargeIcon, nullptr, 1);
-    if (extracted == 0 || !hLargeIcon) {
-        return false;
-    }
-
-    ICONINFO iconInfo{};
-    bool suspicious = false;
-    if (GetIconInfo(hLargeIcon, &iconInfo) && iconInfo.hbmColor) {
-        BITMAP bmp{};
-        GetObjectW(iconInfo.hbmColor, sizeof(BITMAP), &bmp);
-        int width = bmp.bmWidth;
-        int height = std::abs(bmp.bmHeight);
-
-        if (width > 0 && height > 0 && width <= 256 && height <= 256) {
-            BITMAPINFO bi{};
-            bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-            bi.bmiHeader.biWidth = width;
-            bi.bmiHeader.biHeight = -height;
-            bi.bmiHeader.biPlanes = 1;
-            bi.bmiHeader.biBitCount = 32;
-            bi.bmiHeader.biCompression = BI_RGB;
-
-            std::vector<uint8_t> pixels(width * height * 4, 0);
-            HDC hdc = GetDC(nullptr);
-            if (GetDIBits(hdc, iconInfo.hbmColor, 0, height, pixels.data(), &bi, DIB_RGB_COLORS)) {
-                int wordBluePixels = 0;
-                int excelGreenPixels = 0;
-                int pdfRedPixels = 0;
-                int nonTransparent = 0;
-
-                for (size_t i = 0; i + 3 < pixels.size(); i += 4) {
-                    uint8_t b = pixels[i];
-                    uint8_t g = pixels[i + 1];
-                    uint8_t r = pixels[i + 2];
-                    uint8_t a = pixels[i + 3];
-                    if (a < 40) continue;
-                    ++nonTransparent;
-
-                    // Палитра иконки MS Word (синий спектр)
-                    if (b > 145 && r < 75 && g >= 50 && g <= 155 && (b > g + 25)) {
-                        ++wordBluePixels;
-                    }
-                    // Палитра иконки MS Excel (зелёный спектр)
-                    else if (g > 115 && r < 70 && b < 95 && (g > r + 40)) {
-                        ++excelGreenPixels;
-                    }
-                    // Палитра иконки Adobe PDF (красный спектр)
-                    else if (r > 165 && g < 70 && b < 70) {
-                        ++pdfRedPixels;
-                    }
-                }
-
-                if (nonTransparent > 20) {
-                    double blueRatio = static_cast<double>(wordBluePixels) / nonTransparent;
-                    double greenRatio = static_cast<double>(excelGreenPixels) / nonTransparent;
-                    double redRatio = static_cast<double>(pdfRedPixels) / nonTransparent;
-
-                    if (blueRatio > 0.25) {
-                        iconHint = "Исполняемый файл использует иконку в цветовой палитре документа MS Word";
-                        suspicious = true;
-                    } else if (greenRatio > 0.25) {
-                        iconHint = "Исполняемый файл использует иконку в цветовой палитре таблицы MS Excel";
-                        suspicious = true;
-                    } else if (redRatio > 0.25) {
-                        iconHint = "Исполняемый файл использует иконку в цветовой палитре документа PDF";
-                        suspicious = true;
-                    }
-                }
-            }
-            ReleaseDC(nullptr, hdc);
-        }
-    }
-
-    if (iconInfo.hbmColor) DeleteObject(iconInfo.hbmColor);
-    if (iconInfo.hbmMask) DeleteObject(iconInfo.hbmMask);
-    DestroyIcon(hLargeIcon);
-    return suspicious;
-}
-
-bool DriveScanner::hasOfficeMacros(const fs::path& filePath) {
-    std::ifstream file(filePath, std::ios::binary);
-    if (!file) return false;
-
-    std::vector<char> buffer(512 * 1024);
-    file.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-    std::string content(buffer.data(), static_cast<size_t>(file.gcount()));
-
-    // OOXML (.docm, .xlsm, .pptm или переименованный .docx)
-    if (content.find("vbaProject.bin") != std::string::npos) {
-        return true;
-    }
-    // Старый бинарный формат OLE2 (.doc, .xls)
-    if (content.find("_VBA_PROJECT") != std::string::npos ||
-        content.find("Macros") != std::string::npos) {
-        return true;
-    }
-    return false;
-}
-
-bool DriveScanner::checkSuspiciousExtension(const fs::path& filePath, std::string& reason) {
-    std::wstring wname = filePath.filename().wstring();
-    if (wname.find(L'\u202E') != std::wstring::npos || wname.find(L'\u202D') != std::wstring::npos) {
-        reason = "Обнаружен управляющий символ Unicode (RLO-спуфинг) для визуальной подмены расширения";
-        return true;
-    }
-
-    std::string name = toLowerAscii(wideToUtf8(wname));
-    const std::vector<std::string> execExts = {
-        ".exe", ".scr", ".bat", ".cmd", ".vbs", ".vbe", ".js", ".jse", ".ps1", ".hta", ".pif", ".com"
-    };
-    const std::vector<std::string> decoyExts = {
-        ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".rtf", ".jpg", ".jpeg", ".png", ".mp4"
-    };
-
-    for (const auto& ext : execExts) {
-        if (name.size() > ext.size() && name.compare(name.size() - ext.size(), ext.size(), ext) == 0) {
-            std::string basePart = name.substr(0, name.size() - ext.size());
-            // Удаляем пробелы в конце базового имени (приём "report.pdf      .exe")
-            while (!basePart.empty() && basePart.back() == ' ') {
-                basePart.pop_back();
-            }
-            for (const auto& decoy : decoyExts) {
-                if (basePart.size() > decoy.size() &&
-                    basePart.compare(basePart.size() - decoy.size(), decoy.size(), decoy) == 0) {
-                    reason = "Двойное расширение: маскировка исполняемого файла под документ (" + name + ")";
-                    return true;
-                }
-            }
-        }
-    }
-    return false;
-}
-
-void DriveScanner::inspectAutorunInf(const fs::path& filePath,
-                                     const fs::path& rootDir,
-                                     std::vector<Finding>& findings) {
-    std::string text = readTextFileNormalized(filePath);
-    if (text.empty()) return;
-
-    std::istringstream stream(text);
-    std::string line;
-    bool foundCommand = false;
-
-    while (std::getline(stream, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        std::string low = toLowerAscii(line);
-
-        // Убираем пробелы в начале строки
-        size_t firstNonSpace = low.find_first_not_of(" \t");
-        if (firstNonSpace == std::string::npos || low[firstNonSpace] == ';') continue;
-        low = low.substr(firstNonSpace);
-
-        if (low.rfind("open=", 0) == 0 ||
-            low.rfind("shellexecute=", 0) == 0 ||
-            low.find("command=") != std::string::npos) {
-            foundCommand = true;
-            Finding f;
-            f.filePath = filePath.wstring();
-            f.fileName = filePath.filename().wstring();
-            f.category = "Автозапуск (autorun.inf)";
-            f.description = "Обнаружена директива автоматического запуска: «" + line + "»";
-            f.risk = RiskLevel::High;
-            f.score = 75;
-            findings.push_back(std::move(f));
-        }
-    }
-
-    if (!foundCommand) {
-        Finding f;
-        f.filePath = filePath.wstring();
-        f.fileName = filePath.filename().wstring();
-        f.category = "Автозапуск (autorun.inf)";
-        f.description = "На носителе присутствует конфигурационный файл autorun.inf";
-        f.risk = RiskLevel::Medium;
-        f.score = 35;
-        findings.push_back(std::move(f));
-    }
-    (void)rootDir;
-}
-
-void DriveScanner::inspectShortcutLnk(const fs::path& lnkPath, std::vector<Finding>& findings) {
-    IShellLinkW* psl = nullptr;
-    HRESULT hr = CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, reinterpret_cast<void**>(&psl));
-    if (FAILED(hr) || !psl) return;
-
-    IPersistFile* ppf = nullptr;
-    hr = psl->QueryInterface(IID_IPersistFile, reinterpret_cast<void**>(&ppf));
-    if (SUCCEEDED(hr) && ppf) {
-        if (SUCCEEDED(ppf->Load(lnkPath.c_str(), STGM_READ))) {
-            wchar_t targetPath[MAX_PATH]{};
-            wchar_t args[1024]{};
-            psl->GetPath(targetPath, MAX_PATH, nullptr, SLGP_RAWPATH);
-            psl->GetArguments(args, 1024);
-
-            std::string targetUtf8 = wideToUtf8(targetPath);
-            std::string argsUtf8 = wideToUtf8(args);
-            std::string combinedLow = toLowerAscii(targetUtf8 + " " + argsUtf8);
-
-            bool isDangerousTarget =
-                combinedLow.find("cmd.exe") != std::string::npos ||
-                combinedLow.find("powershell") != std::string::npos ||
-                combinedLow.find("mshta") != std::string::npos ||
-                combinedLow.find("wscript") != std::string::npos ||
-                combinedLow.find("cscript") != std::string::npos ||
-                combinedLow.find("rundll32") != std::string::npos ||
-                combinedLow.find(".bat") != std::string::npos ||
-                combinedLow.find(".vbs") != std::string::npos ||
-                combinedLow.find(".ps1") != std::string::npos ||
-                combinedLow.find(".exe") != std::string::npos;
-
-            Finding f;
-            f.filePath = lnkPath.wstring();
-            f.fileName = lnkPath.filename().wstring();
-            f.category = "Ярлык (.lnk)";
-            if (isDangerousTarget) {
-                f.description = "Ярлык запускает интерпретатор или исполняемый файл: " + targetUtf8 +
-                                (argsUtf8.empty() ? "" : (" [аргументы: " + argsUtf8 + "]"));
-                f.risk = RiskLevel::High;
-                f.score = 65;
-            } else {
-                f.description = "Обнаружен ярлык на съёмном носителе (цель: " +
-                                (targetUtf8.empty() ? "не указана" : targetUtf8) + ")";
-                f.risk = RiskLevel::Medium;
-                f.score = 20;
-            }
-            findings.push_back(std::move(f));
-        }
-        ppf->Release();
-    }
-    psl->Release();
-}
-
-void DriveScanner::inspectScriptContent(const fs::path& scriptPath, std::vector<Finding>& findings) {
-    std::ifstream file(scriptPath, std::ios::binary);
-    if (!file) return;
-
-    std::vector<char> buffer(256 * 1024);
-    file.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-    std::string content = toLowerAscii(std::string(buffer.data(), static_cast<size_t>(file.gcount())));
-
-    const std::vector<std::string> suspiciousTokens = {
-        "encodedcommand", "invoke-expression", "iex ", "iex(", "wscript.shell",
-        "createobject", "downloadstring", "downloadfile", "powershell",
-        "hidden", "bypass", "reg add", "schtasks", "net user", "curl ", "bitsadmin"
-    };
-
-    std::vector<std::string> matched;
-    for (const auto& token : suspiciousTokens) {
-        if (content.find(token) != std::string::npos) {
-            matched.push_back(token);
-        }
-    }
-
-    Finding f;
-    f.filePath = scriptPath.wstring();
-    f.fileName = scriptPath.filename().wstring();
-    f.category = "Исполняемый скрипт";
-
-    if (!matched.empty()) {
-        f.description = "В скрипте обнаружены потенциально вредоносные конструкции (" + matched[0] + ")";
-        f.risk = RiskLevel::High;
-        f.score = 60;
-    } else {
-        f.description = "Обнаружен сценарий (" + wideToUtf8(scriptPath.extension().wstring()) + ") на съёмном носителе";
-        f.risk = RiskLevel::Medium;
-        f.score = 30;
-    }
-    findings.push_back(std::move(f));
-}
-
 ScanReport DriveScanner::scanDrive(const std::wstring& rootPath,
                                    const std::wstring& driveLabel,
-                                   ProgressCallback onProgress) {
-    ComInitGuard comGuard;
+                                   ProgressCallback progressCallback) {
     auto startTime = std::chrono::steady_clock::now();
 
     ScanReport report;
     report.drivePath = rootPath;
     report.driveLabel = driveLabel;
-    report.scanTimestamp = QDateTime::currentDateTime().toString("dd.MM.yyyy HH:mm:ss").toStdString();
+    report.scanTimestamp = currentTimestampRu();
 
-    fs::path root(rootPath);
-    std::error_code ec;
-    auto opts = fs::directory_options::skip_permission_denied;
+    std::wstring cleanRoot = rootPath;
+    while (!cleanRoot.empty() && (cleanRoot.back() == L'\\' || cleanRoot.back() == L'/')) {
+        cleanRoot.pop_back();
+    }
 
-    for (fs::recursive_directory_iterator it(root, opts, ec);
-         it != fs::recursive_directory_iterator();
-         it.increment(ec)) {
-        if (ec) {
-            ec.clear();
-            continue;
-        }
+    std::vector<FileCandidate> filesToInspect;
+    filesToInspect.reserve(2048);
 
-        const fs::path currentPath = it->path();
-        const std::wstring wName = currentPath.filename().wstring();
+    std::vector<DirEntry> dirStack;
+    dirStack.push_back(DirEntry{cleanRoot, false});
 
-        // Исключаем легитимные служебные каталоги Windows
-        if (wName == L"System Volume Information" || wName == L"$RECYCLE.BIN" || wName == L"$Recycle.Bin") {
-            it.disable_recursion_pending();
-            continue;
-        }
+    auto lastUiNotify = std::chrono::steady_clock::now();
+    size_t enumeratedFiles = 0;
 
-        DWORD attrs = GetFileAttributesW(currentPath.c_str());
-        bool isHiddenOrSys = (attrs != INVALID_FILE_ATTRIBUTES) &&
-                             ((attrs & FILE_ATTRIBUTE_HIDDEN) || (attrs & FILE_ATTRIBUTE_SYSTEM));
+    // Фаза 1: Быстрый системный обход каталогов
+    while (!dirStack.empty()) {
+        DirEntry current = std::move(dirStack.back());
+        dirStack.pop_back();
 
-        bool isDir = it->is_directory(ec);
-        if (isDir) {
-            report.totalDirsScanned++;
-            if (isHiddenOrSys) {
+        std::wstring searchPattern = current.path + L"\\*";
+        WIN32_FIND_DATAW findData{};
+        HANDLE hFind = FindFirstFileExW(
+            searchPattern.c_str(),
+            FindExInfoBasic,
+            &findData,
+            FindExSearchNameMatch,
+            nullptr,
+            FIND_FIRST_EX_LARGE_FETCH
+            );
+
+        if (hFind == INVALID_HANDLE_VALUE) continue;
+
+        do {
+            const wchar_t* name = findData.cFileName;
+            if (name[0] == L'.' && (name[1] == L'\0' || (name[1] == L'.' && name[2] == L'\0'))) {
+                continue;
+            }
+
+            std::wstring wName(name);
+            std::wstring fullPath = current.path + L"\\" + wName;
+            bool isDir = (findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            bool isHiddenOrSys = (findData.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0;
+
+            if (isDir) {
+                ++report.totalDirsScanned;
+                std::wstring lowerDir = toLowerW(wName);
+                bool isServiceDir = current.insideOsServiceDir || isStandardOsServiceDir(lowerDir);
+
+                if (!isServiceDir && (isHiddenOrSys || (!wName.empty() && wName[0] == L'.'))) {
+                    Finding f;
+                    f.risk = RiskLevel::Medium;
+                    f.score = 20;
+                    f.category = "Скрытая директория";
+                    f.fileName = wName;
+                    f.filePath = fullPath;
+                    f.description = "Пользовательская папка имеет атрибут «Скрытый» или «Системный»";
+                    f.fileSize = 0;
+                    f.isHidden = true;
+                    report.findings.push_back(std::move(f));
+                }
+
+                dirStack.push_back(DirEntry{std::move(fullPath), isServiceDir});
+            } else {
+                ++report.totalFilesScanned;
+                ++enumeratedFiles;
+
+                uint64_t fSize = (static_cast<uint64_t>(findData.nFileSizeHigh) << 32) | findData.nFileSizeLow;
+                filesToInspect.push_back(FileCandidate{
+                    std::move(wName),
+                    std::move(fullPath),
+                    fSize,
+                    isHiddenOrSys,
+                    current.insideOsServiceDir
+                });
+
+                if (progressCallback && (enumeratedFiles % 50 == 0)) {
+                    auto now = std::chrono::steady_clock::now();
+                    if (std::chrono::duration_cast<std::chrono::milliseconds>(now - lastUiNotify).count() >= 100) {
+                        lastUiNotify = now;
+                        progressCallback(enumeratedFiles, filesToInspect.back().fullPath);
+                    }
+                }
+            }
+        } while (FindNextFileW(hFind, &findData));
+
+        FindClose(hFind);
+    }
+
+    // Фаза 2: Многопоточный контент-анализ с однократным открытием файла
+    const size_t totalCandidates = filesToInspect.size();
+    std::atomic<size_t> nextIdx{0};
+    std::atomic<size_t> processedCount{0};
+    std::mutex findingsMutex;
+    std::mutex progressMutex;
+
+    unsigned int threadCount = std::min(6u, std::max(2u, std::thread::hardware_concurrency()));
+    if (totalCandidates < 8) threadCount = 1;
+
+    auto workerFunc = [&]() {
+        std::vector<uint8_t> headBuf(65536);
+
+        while (true) {
+            size_t idx = nextIdx.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= totalCandidates) break;
+
+            const auto& item = filesToInspect[idx];
+            std::wstring lowerName = toLowerW(item.fileName);
+            std::wstring ext = extractExtensionW(lowerName);
+
+            bool detected = false;
+            RiskLevel risk = RiskLevel::Low;
+            int score = 0;
+            std::string category;
+            std::string description;
+
+            HANDLE openHandle = INVALID_HANDLE_VALUE;
+            DWORD headBytesRead = 0;
+
+            // 1. Файл автозапуска autorun.inf
+            if (lowerName == L"autorun.inf") {
+                detected = true;
+                risk = RiskLevel::High;
+                score = 65;
+                category = "Автозапуск носителя";
+                description = "Обнаружен конфигурационный файл автозапуска autorun.inf, используемый для старта вредоносного кода.";
+            }
+            // 2. Двойное маскировочное расширение
+            else if (hasDoubleDisguisedExtension(lowerName)) {
+                detected = true;
+                risk = RiskLevel::High;
+                score = 75;
+                category = "Маскировка расширения";
+                description = "Исполняемый файл замаскирован под документ или медиафайл с помощью двойного расширения.";
+            }
+            // 3. Ярлыки (.lnk)
+            else if (ext == L".lnk") {
+                bool suspiciousLnk = false;
+                openHandle = CreateFileW(item.fullPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+                if (openHandle != INVALID_HANDLE_VALUE) {
+                    if (ReadFile(openHandle, headBuf.data(), static_cast<DWORD>(headBuf.size()), &headBytesRead, nullptr) && headBytesRead > 0) {
+                        const char* suspiciousTokens[] = {"cmd.exe", "powershell", "mshta", "wscript", "cscript", "rundll32", "regsvr32"};
+                        for (const char* tok : suspiciousTokens) {
+                            if (bufferContainsAsciiCaseInsensitive(headBuf.data(), headBytesRead, tok) ||
+                                bufferContainsUtf16LeCaseInsensitive(headBuf.data(), headBytesRead, tok)) {
+                                suspiciousLnk = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                detected = true;
+                if (suspiciousLnk || item.isHiddenOrSys) {
+                    risk = RiskLevel::High;
+                    score = 70;
+                    category = "Вредоносный ярлык";
+                    description = "Ярлык LNK содержит вызов системного интерпретатора команд (cmd/PowerShell/скрипт) или скрыт.";
+                } else {
+                    risk = RiskLevel::Medium;
+                    score = 25;
+                    category = "Подозрительный ярлык";
+                    description = "На съёмном носителе обнаружен файл ярлыка (.lnk), требующий проверки целевого пути.";
+                }
+            }
+            // 4. Исполняемые файлы и сценарии
+            else if (isExecutableOrScriptExt(ext)) {
+                bool suspiciousPayload = false;
+                double entropy = 0.0;
+
+                openHandle = CreateFileW(item.fullPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+                if (openHandle != INVALID_HANDLE_VALUE) {
+                    if (ReadFile(openHandle, headBuf.data(), static_cast<DWORD>(headBuf.size()), &headBytesRead, nullptr) && headBytesRead > 0) {
+                        if (headBytesRead >= 2 && headBuf[0] == 'M' && headBuf[1] == 'Z') {
+                            entropy = computeShannonEntropy(headBuf.data(), headBytesRead);
+                            if (entropy > 7.25) suspiciousPayload = true;
+                        } else {
+                            const char* scriptTokens[] = {"invoke-expression", "frombase64string", "wscript.shell", "urldownloadtofile", "shellexecute", "powershell"};
+                            for (const char* tok : scriptTokens) {
+                                if (bufferContainsAsciiCaseInsensitive(headBuf.data(), headBytesRead, tok) ||
+                                    bufferContainsUtf16LeCaseInsensitive(headBuf.data(), headBytesRead, tok)) {
+                                    suspiciousPayload = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                detected = true;
+                if (item.isHiddenOrSys || item.insideOsServiceDir || suspiciousPayload) {
+                    risk = RiskLevel::High;
+                    score = 65;
+                    category = "Опасный исполняемый объект";
+                    description = (item.isHiddenOrSys || item.insideOsServiceDir)
+                                      ? "Исполняемый файл или сценарий скрыт либо спрятан в служебном каталоге ОС."
+                                      : "Исполняемый модуль или сценарий содержит признаки упаковки (высокая энтропия) либо скрытой загрузки.";
+                } else {
+                    risk = RiskLevel::Medium;
+                    score = 30;
+                    category = "Исполняемый файл / сценарий";
+                    description = "Обнаружен исполняемый файл или командный сценарий на внешнем носителе.";
+                }
+            }
+            // 5. Офисные документы с макросами
+            else if (isMacroCapableExt(ext)) {
+                bool hasMacro = (ext == L".docm" || ext == L".xlsm" || ext == L".pptm" || ext == L".dotm" || ext == L".xltm");
+                if (!hasMacro && item.fileSize > 0 && item.fileSize <= 15 * 1024 * 1024) {
+                    openHandle = CreateFileW(item.fullPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+                    if (openHandle != INVALID_HANDLE_VALUE) {
+                        if (ReadFile(openHandle, headBuf.data(), static_cast<DWORD>(headBuf.size()), &headBytesRead, nullptr) && headBytesRead > 0) {
+                            if (bufferContainsAsciiCaseInsensitive(headBuf.data(), headBytesRead, "vbaProject.bin") ||
+                                bufferContainsAsciiCaseInsensitive(headBuf.data(), headBytesRead, "_VBA_PROJECT")) {
+                                hasMacro = true;
+                            }
+                        }
+                    }
+                }
+
+                if (hasMacro) {
+                    detected = true;
+                    risk = RiskLevel::Medium;
+                    score = 40;
+                    category = "Документ с макросами VBA";
+                    description = "Офисный документ содержит встроенные макросы, способные выполнять код при открытии.";
+                }
+            }
+
+            // 6. Пользовательский скрытый файл
+            if (!detected &&
+                !item.insideOsServiceDir &&
+                !isBenignOsMetadataFile(lowerName) &&
+                (item.isHiddenOrSys || (!item.fileName.empty() && item.fileName[0] == L'.'))) {
+                detected = true;
+                risk = RiskLevel::Low;
+                score = 15;
+                category = "Скрытый файл";
+                description = "Файл имеет атрибут «Скрытый» или «Системный» на съёмном носителе.";
+            }
+
+            if (detected) {
                 Finding f;
-                f.filePath = currentPath.wstring();
-                f.fileName = wName;
-                f.category = "Скрытая директория";
-                f.description = "Папка имеет атрибут «Скрытый» или «Системный»";
-                f.isHidden = true;
-                f.risk = RiskLevel::Medium;
-                f.score = 20;
+                f.risk = risk;
+                f.score = score;
+                f.category = std::move(category);
+                f.fileName = item.fileName;
+                f.filePath = item.fullPath;
+                f.description = std::move(description);
+                f.fileSize = item.fileSize;
+                f.isHidden = item.isHiddenOrSys;
+                f.sha256 = computeSha256SinglePass(item.fullPath, openHandle, headBuf.data(), headBytesRead);
+
+                std::lock_guard<std::mutex> lock(findingsMutex);
                 report.findings.push_back(std::move(f));
             }
-            continue;
-        }
 
-        if (!it->is_regular_file(ec)) continue;
+            if (openHandle != INVALID_HANDLE_VALUE) {
+                CloseHandle(openHandle);
+            }
 
-        report.totalFilesScanned++;
-        if (onProgress && (report.totalFilesScanned % 25 == 0)) {
-            onProgress(report.totalFilesScanned, currentPath.wstring());
-        }
-
-        uint64_t fSize = it->file_size(ec);
-        if (ec) {
-            fSize = 0;
-            ec.clear();
-        }
-
-        size_t findingsBeforeFile = report.findings.size();
-
-        if (isHiddenOrSys) {
-            Finding f;
-            f.filePath = currentPath.wstring();
-            f.fileName = wName;
-            f.category = "Скрытый файл";
-            f.description = "Файл имеет атрибут «Скрытый» или «Системный»";
-            f.isHidden = true;
-            f.risk = RiskLevel::Low;
-            f.score = 10;
-            report.findings.push_back(std::move(f));
-        }
-
-        std::string lowerName = toLowerAscii(wideToUtf8(wName));
-        std::string ext = toLowerAscii(wideToUtf8(currentPath.extension().wstring()));
-
-        // 1. Проверка autorun.inf
-        if (lowerName == "autorun.inf") {
-            inspectAutorunInf(currentPath, root, report.findings);
-        }
-
-        // 2. Проверка двойного расширения и RLO-спуфинга
-        std::string extReason;
-        if (checkSuspiciousExtension(currentPath, extReason)) {
-            Finding f;
-            f.filePath = currentPath.wstring();
-            f.fileName = wName;
-            f.category = "Двойное расширение / Спуфинг";
-            f.description = extReason;
-            f.risk = RiskLevel::High;
-            f.score = 70;
-            report.findings.push_back(std::move(f));
-        }
-
-        // 3. Проверка исполняемых PE-файлов (MZ)
-        bool isPE = isPEExecutable(currentPath);
-        if (isPE) {
-            if (ext != ".exe" && ext != ".dll" && ext != ".scr" && ext != ".sys" && ext != ".msi") {
-                Finding f;
-                f.filePath = currentPath.wstring();
-                f.fileName = wName;
-                f.category = "Подмена типа файла";
-                f.description = "Файл имеет расширение «" + ext + "», но содержит заголовок исполняемого PE-файла (MZ)";
-                f.risk = RiskLevel::High;
-                f.score = 80;
-                report.findings.push_back(std::move(f));
-            } else {
-                std::string iconHint;
-                if (hasDisguisedOfficeIcon(currentPath, iconHint)) {
-                    Finding f;
-                    f.filePath = currentPath.wstring();
-                    f.fileName = wName;
-                    f.category = "Маскировка иконки";
-                    f.description = iconHint;
-                    f.risk = RiskLevel::High;
-                    f.score = 80;
-                    report.findings.push_back(std::move(f));
-                } else if (isHiddenOrSys || currentPath.parent_path() == root) {
-                    Finding f;
-                    f.filePath = currentPath.wstring();
-                    f.fileName = wName;
-                    f.category = "Подозрительный .exe";
-                    f.description = isHiddenOrSys
-                                        ? "Исполняемый файл находится в скрытой области"
-                                        : "Исполняемый файл расположен в корне съёмного носителя";
-                    f.risk = RiskLevel::Medium;
-                    f.score = 30;
-                    report.findings.push_back(std::move(f));
+            size_t done = processedCount.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (progressCallback && (done % 40 == 0 || done == totalCandidates)) {
+                std::lock_guard<std::mutex> lock(progressMutex);
+                auto now = std::chrono::steady_clock::now();
+                if (done == totalCandidates ||
+                    std::chrono::duration_cast<std::chrono::milliseconds>(now - lastUiNotify).count() >= 100) {
+                    lastUiNotify = now;
+                    progressCallback(done, item.fullPath);
                 }
             }
         }
+    };
 
-        // 4. Проверка ярлыков .lnk
-        if (ext == ".lnk") {
-            inspectShortcutLnk(currentPath, report.findings);
-        }
-
-        // 5. Проверка скриптов
-        if (ext == ".ps1" || ext == ".vbs" || ext == ".vbe" || ext == ".js" ||
-            ext == ".jse" || ext == ".bat" || ext == ".cmd" || ext == ".hta" || ext == ".wsf") {
-            inspectScriptContent(currentPath, report.findings);
-        }
-
-        // 6. Проверка макросов в документах Office
-        if (ext == ".doc" || ext == ".docm" || ext == ".docx" ||
-            ext == ".xls" || ext == ".xlsm" || ext == ".xlsx" ||
-            ext == ".ppt" || ext == ".pptm") {
-            if (hasOfficeMacros(currentPath)) {
-                Finding f;
-                f.filePath = currentPath.wstring();
-                f.fileName = wName;
-                f.category = "Макросы Office";
-                f.description = "В документе обнаружен встроенный исполняемый VBA-макрос";
-                f.risk = RiskLevel::Medium;
-                f.score = 45;
-                report.findings.push_back(std::move(f));
-            }
-        }
-
-        // Для всех находок по этому файлу проставляем размер и SHA-256
-        if (report.findings.size() > findingsBeforeFile) {
-            std::string sha = computeSha256(currentPath);
-            for (size_t i = findingsBeforeFile; i < report.findings.size(); ++i) {
-                report.findings[i].fileSize = fSize;
-                report.findings[i].sha256 = sha;
-                report.findings[i].isHidden = isHiddenOrSys;
-            }
-        }
+    std::vector<std::thread> workers;
+    workers.reserve(threadCount);
+    for (unsigned int t = 0; t < threadCount; ++t) {
+        workers.emplace_back(workerFunc);
+    }
+    for (auto& t : workers) {
+        t.join();
     }
 
+    std::sort(report.findings.begin(), report.findings.end(), [](const Finding& a, const Finding& b) {
+        if (a.score != b.score) return a.score > b.score;
+        return a.filePath < b.filePath;
+    });
+
     int totalScore = 0;
+    bool hasHigh = false;
     for (const auto& f : report.findings) {
         totalScore += f.score;
+        if (f.risk == RiskLevel::High) hasHigh = true;
+    }
+
+    report.totalRiskScore = totalScore;
+    if (report.findings.empty()) {
+        report.verdict = VerdictType::Clean;
+    } else if (hasHigh) {
+        report.verdict = VerdictType::DeepForensics;
+    } else {
+        report.verdict = VerdictType::Quarantine;
     }
 
     auto endTime = std::chrono::steady_clock::now();
     report.durationSeconds = std::chrono::duration<double>(endTime - startTime).count();
-    report.totalRiskScore = totalScore;
-    report.verdict = ScannerUtils::evaluateVerdict(totalScore, report.findings);
-
     return report;
 }

@@ -27,6 +27,13 @@ if(${QT_VERSION_MAJOR} GREATER_EQUAL 6)
     qt_add_executable(FreeWillsAllusion
         MANUAL_FINALIZATION
         ${PROJECT_SOURCES}
+        LoadingScreens.h LoadingScreens.cpp
+        app_icon.rc
+    )
+    qt_add_resources(FreeWillsAllusion "app_resources"
+        PREFIX "/"
+        FILES
+            icon.png
     )
 else()
     add_executable(FreeWillsAllusion
